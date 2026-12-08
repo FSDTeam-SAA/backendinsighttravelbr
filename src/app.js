@@ -18,7 +18,7 @@ app.use(helmet());
 
 app.use(
   cors({
-    origin: '*',
+    origin: 'https://admin.goinsight.app',
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
   })
