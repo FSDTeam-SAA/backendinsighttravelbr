@@ -26,7 +26,8 @@ app.use(
 
 app.use(morgan(':method :url :status :response-time ms'));
 
-app.use(express.json());
+// Trips are saved as one JSON document (itinerary + guides), so allow more than the 100kb default
+app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Global rate limit — tighter per-resource limits are applied in individual routers

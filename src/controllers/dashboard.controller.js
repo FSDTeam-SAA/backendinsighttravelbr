@@ -25,7 +25,7 @@ export const getDashboardStats = catchAsync(async (req, res, next) => {
     Trip.find()
       .sort({ createdAt: -1 })
       .limit(5)
-      .select('name startDate endDate status fromCountry toCountry heroImage'),
+      .select('name startDate endDate status countries fromCountry toCountry heroImage'),
 
     Traveler.find()
       .sort({ createdAt: -1 })

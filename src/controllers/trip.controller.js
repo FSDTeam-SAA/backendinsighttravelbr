@@ -11,11 +11,58 @@ const safeParseJSON = (val) => {
   try { return JSON.parse(val); } catch { return val; }
 };
 
-// Fields an admin is allowed to update on a trip document
-const ALLOWED_TRIP_FIELDS = [
-  'name', 'fromCountry', 'toCountry', 'startDate', 'endDate',
-  'departureDate', 'departureTime', 'travelers', 'destinationGuides', 'usefulApps',
+// Fields an admin is allowed to write on a trip document
+const TEXT_TRIP_FIELDS = ['name', 'startDate', 'endDate', 'departureTime'];
+const JSON_TRIP_FIELDS = [
+  'countries', 'travelers', 'itinerary', 'countryGuides', 'usefulApps', 'heroImage',
 ];
+
+const pickTripFields = (body = {}) => {
+  const fields = {};
+  TEXT_TRIP_FIELDS.forEach((f) => {
+    if (body[f] !== undefined) fields[f] = body[f];
+  });
+  JSON_TRIP_FIELDS.forEach((f) => {
+    if (body[f] !== undefined) fields[f] = safeParseJSON(body[f]);
+  });
+  if (fields.heroImage === null) fields.heroImage = { public_id: '', url: '' };
+  if (body.isDraft !== undefined) {
+    // 'Ongoing' is re-evaluated against endDate by the pre-save hook
+    fields.status = String(body.isDraft) === 'true' ? 'Draft' : 'Ongoing';
+  }
+  return fields;
+};
+
+// multer decodes file names as latin1, which breaks accented names
+const originalName = (file) => Buffer.from(file.originalname, 'latin1').toString('utf8');
+
+const collectAssetIds = (trip) =>
+  [
+    trip.heroImage?.public_id,
+    ...(trip.itinerary ?? []).flatMap((day) =>
+      day.timeSlots.flatMap((slot) => slot.attachments.map((a) => a.public_id))
+    ),
+  ].filter(Boolean);
+
+// Delete files from storage once no trip uses them any more.
+// Duplicated trips share files with the original, so always check first.
+const releaseAssets = async (publicIds) => {
+  await Promise.all(
+    [...new Set(publicIds)].map(async (id) => {
+      try {
+        const inUse = await Trip.exists({
+          $or: [
+            { 'heroImage.public_id': id },
+            { 'itinerary.timeSlots.attachments.public_id': id },
+          ],
+        });
+        if (!inUse) await deleteFromCloudinary(id);
+      } catch (err) {
+        console.error(`Could not delete file ${id}:`, err?.message ?? err);
+      }
+    })
+  );
+};
 
 // Fields an admin is allowed to set on a time slot
 const ALLOWED_SLOT_FIELDS = ['activityTime', 'activityTitle', 'supplier', 'description', 'order'];
@@ -44,7 +91,7 @@ export const getAllTrips = catchAsync(async (req, res, next) => {
 
   if (req.query.search) {
     const regex = new RegExp(req.query.search, 'i');
-    filter.$or = [{ name: regex }, { toCountry: regex }];
+    filter.$or = [{ name: regex }, { countries: regex }, { toCountry: regex }];
   }
 
   if (req.query.status && req.query.status !== 'All') {
@@ -86,36 +133,42 @@ export const getTripById = catchAsync(async (req, res, next) => {
   });
 });
 
+// ── POST /trips/assets ────────────────────────────────────────────────────────
+// Stores one file (hero image or activity attachment); the returned object is then
+// saved as part of the trip.
+export const uploadTripAsset = catchAsync(async (req, res, next) => {
+  if (!req.file) return next(new AppError(400, 'No file was uploaded'));
+
+  const result = await uploadOnCloudinary(req.file.buffer, 'insighttravelbr/trips');
+
+  sendResponse(res, {
+    statusCode: 201,
+    success: true,
+    message: 'File uploaded successfully',
+    data: {
+      asset: {
+        public_id: result.public_id,
+        url: result.secure_url,
+        filename: originalName(req.file),
+      },
+    },
+  });
+});
+
 // ── POST /trips ───────────────────────────────────────────────────────────────
 export const createTrip = catchAsync(async (req, res, next) => {
-  const body = req.body;
+  const trip = new Trip({ ...pickTripFields(req.body), createdBy: req.user._id });
 
-  if (!body.startDate || !body.endDate) {
-    return next(new AppError(400, 'startDate and endDate are required'));
+  if (!trip.itinerary.length && trip.startDate && trip.endDate) {
+    trip.itinerary = buildItinerary(trip.startDate, trip.endDate);
   }
 
-  let heroImage = { public_id: '', url: '' };
+  await trip.validate(); // before uploading, so an invalid trip leaves no orphan file
   if (req.file) {
     const result = await uploadOnCloudinary(req.file.buffer, 'insighttravelbr/trips');
-    heroImage = { public_id: result.public_id, url: result.secure_url };
+    trip.heroImage = { public_id: result.public_id, url: result.secure_url };
   }
-
-  const trip = await Trip.create({
-    heroImage,
-    name: body.name,
-    fromCountry: body.fromCountry,
-    toCountry: body.toCountry,
-    startDate: body.startDate,
-    endDate: body.endDate,
-    departureDate: body.departureDate,
-    departureTime: body.departureTime,
-    travelers: safeParseJSON(body.travelers) || [],
-    // itinerary: buildItinerary(body.startDate, body.endDate),
-    itinerary: safeParseJSON(body.itinerary) || buildItinerary(body.startDate, body.endDate), // allow custom itinerary via JSON, fallback to auto-build
-    destinationGuides: safeParseJSON(body.destinationGuides),
-    usefulApps: safeParseJSON(body.usefulApps) || [],
-    createdBy: req.user._id,
-  });
+  await trip.save();
 
   sendResponse(res, {
     statusCode: 201,
@@ -125,25 +178,51 @@ export const createTrip = catchAsync(async (req, res, next) => {
   });
 });
 
+// ── POST /trips/:id/duplicate ─────────────────────────────────────────────────
+// The copy starts as a draft so travelers do not see it until it is published.
+export const duplicateTrip = catchAsync(async (req, res, next) => {
+  const source = await Trip.findById(req.params.id);
+  if (!source) return next(new AppError(404, 'Trip not found'));
+
+  const { _id, __v, createdAt, updatedAt, ...copy } = source.toObject({ virtuals: false });
+  copy.itinerary = (copy.itinerary ?? []).map(({ _id: _dayId, ...day }) => ({
+    ...day,
+    timeSlots: day.timeSlots.map(({ _id: _slotId, ...slot }) => slot),
+  }));
+
+  const trip = await Trip.create({
+    ...copy,
+    name: `${source.name || 'Untitled trip'} (Copy)`,
+    status: 'Draft',
+    createdBy: req.user._id,
+  });
+
+  sendResponse(res, {
+    statusCode: 201,
+    success: true,
+    message: 'Trip duplicated successfully',
+    data: { trip },
+  });
+});
+
 // ── PATCH /trips/:id ──────────────────────────────────────────────────────────
 export const updateTrip = catchAsync(async (req, res, next) => {
   const trip = await Trip.findById(req.params.id);
   if (!trip) return next(new AppError(404, 'Trip not found'));
 
+  const previousAssets = collectAssetIds(trip);
+  trip.set(pickTripFields(req.body));
+
+  await trip.validate();
   if (req.file) {
-    if (trip.heroImage?.public_id) await deleteFromCloudinary(trip.heroImage.public_id);
     const result = await uploadOnCloudinary(req.file.buffer, 'insighttravelbr/trips');
     trip.heroImage = { public_id: result.public_id, url: result.secure_url };
   }
-
-  ALLOWED_TRIP_FIELDS.forEach((field) => {
-    if (req.body[field] !== undefined) {
-      trip[field] = safeParseJSON(req.body[field]);
-    }
-  });
-
   // pre-save hook re-calculates status from endDate automatically
   await trip.save();
+
+  const currentAssets = new Set(collectAssetIds(trip));
+  await releaseAssets(previousAssets.filter((id) => !currentAssets.has(id)));
 
   sendResponse(res, {
     statusCode: 200,
@@ -158,19 +237,8 @@ export const deleteTrip = catchAsync(async (req, res, next) => {
   const trip = await Trip.findById(req.params.id);
   if (!trip) return next(new AppError(404, 'Trip not found'));
 
-  // Collect every Cloudinary asset on the trip
-  const publicIds = [];
-  if (trip.heroImage?.public_id) publicIds.push(trip.heroImage.public_id);
-  trip.itinerary?.forEach((day) => {
-    day.timeSlots?.forEach((slot) => {
-      slot.attachments?.forEach((att) => {
-        if (att.public_id) publicIds.push(att.public_id);
-      });
-    });
-  });
-
-  await Promise.all(publicIds.map((id) => deleteFromCloudinary(id)));
   await trip.deleteOne();
+  await releaseAssets(collectAssetIds(trip));
 
   sendResponse(res, {
     statusCode: 200,
@@ -196,7 +264,7 @@ export const addTimeSlot = catchAsync(async (req, res, next) => {
       attachments.push({
         public_id: result.public_id,
         url: result.secure_url,
-        filename: file.originalname,
+        filename: originalName(file),
       });
     }
   }
@@ -244,7 +312,7 @@ export const updateTimeSlot = catchAsync(async (req, res, next) => {
       slot.attachments.push({
         public_id: result.public_id,
         url: result.secure_url,
-        filename: file.originalname,
+        filename: originalName(file),
       });
     }
   }
@@ -252,11 +320,11 @@ export const updateTimeSlot = catchAsync(async (req, res, next) => {
   // Remove attachments: client sends array of public_ids to delete
   const toRemove = safeParseJSON(req.body.removeAttachments) || [];
   if (toRemove.length) {
-    await Promise.all(toRemove.map((id) => deleteFromCloudinary(id)));
     slot.attachments = slot.attachments.filter((a) => !toRemove.includes(a.public_id));
   }
 
   await trip.save();
+  if (toRemove.length) await releaseAssets(toRemove);
 
   sendResponse(res, {
     statusCode: 200,
@@ -279,15 +347,11 @@ export const deleteTimeSlot = catchAsync(async (req, res, next) => {
   const slot = day.timeSlots.id(slotId);
   if (!slot) return next(new AppError(404, 'Time slot not found'));
 
-  // Delete every Cloudinary attachment on this slot
-  await Promise.all(
-    (slot.attachments ?? [])
-      .filter((a) => a.public_id)
-      .map((a) => deleteFromCloudinary(a.public_id))
-  );
+  const slotAssets = (slot.attachments ?? []).map((a) => a.public_id).filter(Boolean);
 
   slot.deleteOne();
   await trip.save();
+  await releaseAssets(slotAssets);
 
   sendResponse(res, {
     statusCode: 200,

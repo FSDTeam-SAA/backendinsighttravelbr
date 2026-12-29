@@ -1,4 +1,5 @@
 import { v2 as cloudinary } from 'cloudinary';
+import AppError from '../utils/AppError.js';
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -11,7 +12,10 @@ export const uploadOnCloudinary = (buffer, folder) => {
     const stream = cloudinary.uploader.upload_stream(
       { folder },
       (error, result) => {
-        if (error) return reject(error);
+        if (error) {
+          console.error('Cloudinary upload failed:', error.http_code, error.message);
+          return reject(new AppError(502, 'The file could not be uploaded to storage. Please try again.'));
+        }
         resolve(result);
       }
     );

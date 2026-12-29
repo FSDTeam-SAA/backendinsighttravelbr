@@ -3,6 +3,8 @@ import {
   getAllTrips,
   getTripById,
   createTrip,
+  uploadTripAsset,
+  duplicateTrip,
   updateTrip,
   deleteTrip,
   addTimeSlot,
@@ -11,7 +13,6 @@ import {
 } from '../controllers/trip.controller.js';
 import { protect, restrictTo } from '../middleware/auth.middleware.js';
 import { uploadSingle, uploadMultiple } from '../middleware/multer.middleware.js';
-import { validateRequiredFields } from '../middleware/validate.middleware.js';
 import validateObjectId from '../utils/validateObjectId.js';
 
 const router = express.Router();
@@ -20,12 +21,10 @@ router.use(protect, restrictTo('admin'));
 
 // ── Trip CRUD ─────────────────────────────────────────────────────────────────
 router.get('/', getAllTrips);
-router.post(
-  '/',
-  uploadSingle('heroImage'),
-  validateRequiredFields(['name', 'fromCountry', 'toCountry', 'startDate', 'endDate', 'departureDate', 'departureTime']),
-  createTrip
-);
+// Required fields are enforced by the Trip model (drafts may be incomplete)
+router.post('/', uploadSingle('heroImage'), createTrip);
+router.post('/assets', uploadSingle('file'), uploadTripAsset);
+router.post('/:id/duplicate', validateObjectId('id'), duplicateTrip);
 
 router.get('/:id', validateObjectId('id'), getTripById);
 router.patch('/:id', validateObjectId('id'), uploadSingle('heroImage'), updateTrip);

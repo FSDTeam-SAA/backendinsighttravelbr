@@ -46,7 +46,7 @@ export const getTravelerById = catchAsync(async (req, res, next) => {
 
   // Relationship lives on Trip side — query trips this traveler is part of
   const trips = await Trip.find({ travelers: traveler._id })
-    .select('name startDate endDate status fromCountry toCountry heroImage');
+    .select('name startDate endDate status countries fromCountry toCountry heroImage');
 
   sendResponse(res, {
     statusCode: 200,
@@ -145,8 +145,8 @@ export const getTravelerTrips = catchAsync(async (req, res, next) => {
   if (!traveler) return next(new AppError(404, 'Traveler not found'));
 
   const trips = await Trip.find({ travelers: traveler._id , status: 'Ongoing' })
-    // .select('name startDate endDate status fromCountry toCountry heroImage')
-    .sort({ startDate: -1 });
+    .sort({ startDate: -1 })
+    .populate('itinerary.timeSlots.supplier', 'name phone');
 
   sendResponse(res, {
     statusCode: 200,

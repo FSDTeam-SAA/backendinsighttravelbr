@@ -8,7 +8,7 @@ export const initTripStatusJob = () => {
       const result = await Trip.updateMany(
         {
           endDate: { $lt: new Date() },
-          status: { $ne: 'End' },
+          status: 'Ongoing',
         },
         { $set: { status: 'End' } }
       );

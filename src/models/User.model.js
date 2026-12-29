@@ -41,15 +41,15 @@ const userSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-userSchema.pre('save', async function (next) {
-  if (!this.isModified('password')) return next();
+// Mongoose 9 no longer passes `next` to middleware — returning is enough
+userSchema.pre('save', async function () {
+  if (!this.isModified('password')) return;
   this.password = await bcrypt.hash(this.password, 12);
   // Stamp passwordChangedAt slightly in the past so JWT issued right after
   // password change is still valid for the current request
   if (!this.isNew) {
     this.passwordChangedAt = new Date(Date.now() - 1000);
   }
-  next();
 });
 
 // Compare candidate password against stored hash
